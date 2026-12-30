@@ -1,0 +1,584 @@
+name: Test cattery image
+
+# Staging copy of packer/github_runner_cattery/test-cattery-image.example.yml
+# from paritytech/devops-cloud-infra. Run it from the Actions tab after the
+# staging instance templates are moved to a new cattery image, and before the
+# same image goes to prod.
+#
+# It checks that every staging template boots an image that takes jobs, that
+# apt works, and that the tools listed in INSTALLED_SOFTWARE.md are present.
+#
+# Differences from the example:
+#   - `runs-on` is the bare tray label. Cattery runners are a runner scale set
+#     and are addressed by that one label, like every other workflow here.
+#   - The matrix is one label per staging instance template.
+#   - No schedule: each run creates one VM per label.
+#   - Added: image/runner identity with an optional version check, an
+#     `apt-get update` + install step, a package list artifact.
+#   - Falco is not checked: `install_falco` is false for every image source.
+#   - The ci-unified prepull is only expected on amd64.
+#   - Added jobs that mirror the usual workloads: a build inside the ci-unified
+#     container (what most polkadot-sdk jobs do), a docker image build, the
+#     local-SSD workspace mount, an artifact round trip.
+#   - `scale` and `long` repeat the matrix_job / long_job of
+#     test-cattery-gce-stg.yml so one run of this file is the whole check.
+#
+# Jobs:
+#   test-image       one VM per staging template: identity, apt, tools, docker
+#   container-build  ci-unified container, cargo build + nextest
+#   scale            4 jobs at once on parity-large (scale-up)
+#   long             one job that outlives cattery's 15-minute stale timer
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: "Image version the VMs must run, e.g. v51. Empty = only print it."
+        required: false
+        default: ""
+      scale:
+        description: "Run 4 parallel jobs on parity-large"
+        type: boolean
+        default: true
+      long:
+        description: "Run a 16-minute job on parity-large"
+        type: boolean
+        default: true
+
+env:
+  # Keep equal to IMAGE in polkadot-sdk's .github/env. It is also the tag the
+  # amd64 runner image pre-pulls (CI_UNIFIED_IMAGE in the packer install.sh).
+  CI_UNIFIED_IMAGE: docker.io/paritytech/ci-unified:bookworm-1.93.0-2026-01-27-v202610221141
+
+jobs:
+  test-image:
+    name: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # label                       staging instance template
+        runner:
+          - parity-large                # cattery-default-stg
+          - parity-large-persistent     # cattery-default-persistent-stg
+          - parity-int-ubuntu           # cattery-kvm-stg
+          - parity-benchmark            # cattery-benchmark-stg
+          - parity-benchmark-persistent # cattery-benchmark-persistent-stg
+          - parity-weights              # cattery-weights-stg
+          - parity-default-arm64        # cattery-arm64-stg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Image identity
+        if: always()
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -e
+          echo "::group::os-release"
+          cat /etc/os-release
+          echo "::endgroup::"
+          echo "::group::kernel + uptime"
+          uname -a
+          uptime
+          echo "::endgroup::"
+          echo "::group::disk + memory"
+          df -h /
+          free -h
+          echo "::endgroup::"
+          echo "::group::image + runner"
+          image=$(curl -fsS -H 'Metadata-Flavor: Google' \
+              http://metadata.google.internal/computeMetadata/v1/instance/image)
+          echo "source image:  ${image##*/}"
+          echo "architecture:  $(dpkg --print-architecture)"
+          echo "runner:        $(/home/runner/actions-runner/bin/Runner.Listener --version 2>&1 | head -n 1 || true)"
+          echo "cattery agent: $(/home/cattery/cattery --version 2>&1 | head -n 1 || true)"
+          echo "::endgroup::"
+          expected="${EXPECTED_VERSION:-}"
+          if [ -n "$expected" ]; then
+              case "${image##*/}" in
+                  cattery-ubuntu-"$expected"|cattery-ubuntu-arm64-"$expected")
+                      echo "OK: image is $expected" ;;
+                  *)
+                      echo "FAILED: expected a cattery image at $expected, got ${image##*/}"
+                      exit 1 ;;
+              esac
+          fi
+
+      # Every vendor repo baked into the image must still verify. An expired
+      # signing key (pkgs.k8s.io on images before v51) fails here with
+      # EXPKEYSIG and exit code 100.
+      - name: apt — update and install
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          # Wait for a boot-time apt run to release the lock instead of failing.
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends hello
+          hello
+
+      # Templates with local SSDs: a boot service from the image builds a RAID0
+      # array and mounts it as the job workspace. If it fails, jobs land on
+      # the boot disk, which is smaller and slower.
+      - name: Workspace is on the local-SSD array
+        if: always() && contains(fromJSON('["parity-large","parity-benchmark","parity-benchmark-persistent","parity-weights"]'), matrix.runner)
+        shell: bash
+        run: |
+          set -e
+          ws=/home/runner/actions-runner/_work
+          src=$(findmnt -n -o SOURCE --target "$ws")
+          echo "workspace $ws is on $src"
+          df -h "$ws"
+          systemctl is-active create-raid.service || true
+          if [ "$src" != "/dev/md0" ]; then
+              echo "FAILED: expected the workspace on /dev/md0"
+              exit 1
+          fi
+
+      - name: Helper — define check function
+        if: always()
+        run: |
+          # Reusable helper written to a file so subsequent steps can `source` it.
+          cat > /tmp/check.sh <<'BASH'
+          # check <binary> [version-cmd...]
+          # Marks pass if binary resolves; runs version-cmd best-effort and prints
+          # first line of output. Increments $fail on missing binary.
+          fail=${fail:-0}
+          check() {
+              local name="$1"; shift
+              if command -v "$name" >/dev/null 2>&1; then
+                  if [ $# -gt 0 ]; then
+                      local out
+                      out=$("$@" 2>&1 | head -n 1 || true)
+                      printf "  ✓ %-25s %s\n" "$name" "$out"
+                  else
+                      printf "  ✓ %-25s\n" "$name"
+                  fi
+              else
+                  printf "  ✗ %-25s MISSING\n" "$name"
+                  fail=$((fail + 1))
+              fi
+          }
+          # check_path <label> <path>
+          check_path() {
+              local label="$1" p="$2"
+              if [ -e "$p" ]; then
+                  printf "  ✓ %-25s (%s)\n" "$label" "$p"
+              else
+                  printf "  ✗ %-25s MISSING (%s)\n" "$label" "$p"
+                  fail=$((fail + 1))
+              fi
+          }
+          # finish — exits non-zero if anything missing
+          finish() {
+              if [ "$fail" -gt 0 ]; then
+                  echo
+                  echo "FAILED: $fail missing item(s)"
+                  exit 1
+              fi
+              echo
+              echo "OK"
+          }
+          BASH
+
+      - name: apt — core utilities
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check getfacl getfacl --version
+          check aria2c aria2c --version
+          check autoconf autoconf --version
+          check automake automake --version
+          check ld ld --version
+          check bison bison --version
+          check brotli brotli --version
+          check bzip2 bzip2 --help
+          check curl curl --version
+          check dbus-send dbus-send --version
+          check dig dig -v
+          check dpkg-buildpackage dpkg-buildpackage --version
+          check fakeroot fakeroot --version
+          check file file --version
+          check flex flex --version
+          check gcc gcc --version
+          check g++ g++ --version
+          check gpg gpg --version
+          check ip ip -V
+          check ping ping -V
+          check jq jq --version
+          check lz4 lz4 --version
+          check m4 m4 --version
+          check make make --version
+          check mediainfo mediainfo --version
+          check hg hg --version
+          check netstat netstat --version
+          check nc
+          check ssh
+          check 7z
+          check parallel parallel --version
+          check patchelf patchelf --version
+          check pigz
+          check pkg-config pkg-config --version
+          check rpm rpm --version
+          check rsync rsync --version
+          check shellcheck shellcheck --version
+          check sqlite3 sqlite3 --version
+          check sshpass sshpass -V
+          check swig
+          check tar tar --version
+          check telnet
+          check makeinfo makeinfo --version
+          check tree tree --version
+          check unzip
+          check wget wget --version
+          check yamllint yamllint --version
+          check zip
+          check zsync zsync --version
+          check zstd zstd --version
+          check Xvfb
+          check xz xz --version
+          finish
+
+      - name: apt — build tools (cmake / ninja / ant / maven / gradle)
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check cmake cmake --version
+          check ninja ninja --version
+          check ant ant -version
+          check mvn mvn --version
+          check gradle gradle --version
+          finish
+
+      - name: apt — container tooling (buildah / podman / skopeo)
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check buildah buildah --version
+          check podman podman --version
+          check skopeo skopeo --version
+          finish
+
+      - name: Languages — Go / Java / PHP / Ruby / Rust / Node / .NET
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check go go version
+          check java
+          check javac
+          # JAVA_HOME exported in /etc/environment; login shells pick it up.
+          if [ -n "${JAVA_HOME:-}" ]; then
+              check_path "JAVA_HOME"          "$JAVA_HOME"
+          else
+              # /etc/environment isn't sourced in non-login shells — read directly.
+              jh=$(grep '^JAVA_HOME=' /etc/environment | cut -d= -f2)
+              check_path "JAVA_HOME (env file)" "$jh"
+          fi
+          check php php --version
+          check composer composer --version
+          check ruby ruby --version
+          check gem gem --version
+          # rustup/cargo/rustc live under /usr/local/{cargo,rustup} (chown'd to
+          # runner) with symlinks in /usr/local/bin, so they resolve on the
+          # default PATH without sourcing any env file. No default toolchain is
+          # installed — `rustup toolchain install stable` (or pick a version)
+          # in your job before invoking cargo.
+          check rustup rustup --version
+          check cargo cargo --version
+          check rustc rustc --version
+          check node node --version
+          check npm npm --version
+          check dotnet dotnet --info
+          finish
+
+      - name: Vendor CLIs — Packer / Azure / PowerShell / gcloud / kubectl / gh
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check packer packer --version
+          check az
+          check pwsh pwsh --version
+          check gcloud gcloud --version
+          check kubectl kubectl version --client
+          check gh gh --version
+          # Alloy installed by install.sh — service binary, may not be on PATH
+          check_path "alloy binary" "/usr/bin/alloy"
+          finish
+
+      - name: Single-binary downloads — AWS / Helm / yq / kustomize / kind / minikube / Bazelisk / Pulumi
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check aws aws --version
+          check helm helm version --short
+          check yq yq --version
+          check kustomize kustomize version
+          check kind kind version
+          check minikube minikube version
+          check_path "bazelisk"  "/usr/local/bin/bazelisk"
+          check_path "bazel symlink" "/usr/local/bin/bazel"
+          check pulumi pulumi version
+          finish
+
+      - name: Web servers — installed but disabled
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check_path "apache2" "/usr/sbin/apache2"
+          check_path "nginx"   "/usr/sbin/nginx"
+          for svc in apache2 nginx; do
+              # systemctl is-enabled prints the state to stdout AND returns
+              # non-zero for "disabled"/"masked"/"static". We don't want the
+              # exit status capture pattern `cmd || echo X` because it appends
+              # to stdout. Capture stdout, then default if empty.
+              state=$(systemctl is-enabled "$svc" 2>/dev/null) || true
+              [ -z "$state" ] && state="unknown"
+              if [ "$state" = "disabled" ] || [ "$state" = "masked" ]; then
+                  printf "  ✓ %-25s disabled at boot (%s)\n" "$svc" "$state"
+              else
+                  printf "  ✗ %-25s expected disabled, got: %s\n" "$svc" "$state"
+                  fail=$((fail + 1))
+              fi
+          done
+          finish
+
+      - name: Databases — installed but disabled
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check psql psql --version
+          # mysql client, from mysql-server
+          check mysql mysql --version
+          # Service should NOT be running at boot.
+          for svc in postgresql mysql; do
+              state=$(systemctl is-enabled "$svc" 2>/dev/null) || true
+              [ -z "$state" ] && state="absent"
+              case "$state" in
+                  disabled|masked|absent|not-found)
+                      printf "  ✓ %-25s not enabled at boot (%s)\n" "$svc" "$state"
+                      ;;
+                  *)
+                      printf "  ✗ %-25s expected disabled, got: %s\n" "$svc" "$state"
+                      fail=$((fail + 1))
+                      ;;
+              esac
+          done
+          finish
+
+      - name: Cattery-specific — runner / cattery agent / forklift / docker
+        if: always()
+        shell: bash
+        run: |
+          source /tmp/check.sh
+          check_path "cattery binary"     "/home/cattery/cattery"
+          check_path "actions-runner dir" "/home/runner/actions-runner"
+          check forklift
+          check docker docker --version
+          # ci-unified docker image was pre-pulled at build time
+          if docker image inspect "$(grep -oE 'docker.io/paritytech/ci-unified:[^ ]+' /tmp/scripts/install.sh 2>/dev/null || echo '')" >/dev/null 2>&1; then
+              printf "  ✓ ci-unified image present\n"
+          elif docker images --format '{{.Repository}}:{{.Tag}}' | grep -q '^docker.io/paritytech/ci-unified:\|^paritytech/ci-unified:'; then
+              tag=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^docker.io/paritytech/ci-unified:\|^paritytech/ci-unified:' | head -1)
+              printf "  ✓ %-25s %s\n" "ci-unified image" "$tag"
+          elif [ "$(dpkg --print-architecture)" != "amd64" ]; then
+              # The image is published for amd64 only, so nothing is prepulled.
+              printf "  - ci-unified prepull not expected on %s\n" "$(dpkg --print-architecture)"
+          else
+              printf "  ✗ ci-unified image not pre-pulled\n"
+              fail=$((fail + 1))
+          fi
+          finish
+
+      - name: Functional — actually run a docker container
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          # From the public ECR mirror: unauthenticated Docker Hub pulls are
+          # rate limited per egress address.
+          docker run --rm public.ecr.aws/docker/library/hello-world:latest | tail -5
+          # If the cattery image pre-pulled ci-unified, run a one-shot in it.
+          tag=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^docker.io/paritytech/ci-unified:\|^paritytech/ci-unified:' | head -1 || true)
+          if [ -n "$tag" ]; then
+              docker run --rm "$tag" bash -c "echo 'ci-unified container ran OK'; uname -a"
+          fi
+          # The pre-pull only helps if it is the tag the jobs ask for.
+          if [ "$(dpkg --print-architecture)" = "amd64" ]; then
+              if docker image inspect "$CI_UNIFIED_IMAGE" >/dev/null 2>&1; then
+                  echo "pre-pulled tag matches CI_UNIFIED_IMAGE"
+              else
+                  echo "FAILED: $CI_UNIFIED_IMAGE is not pre-pulled (found: ${tag:-none})"
+                  exit 1
+              fi
+          fi
+
+      # Image builds (docker/build-push-action in the real workflows): daemon,
+      # buildx and a RUN step, no push.
+      - name: Functional — build a docker image
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          ctx=$(mktemp -d)
+          cat > "$ctx/Dockerfile" <<'DOCKERFILE'
+          FROM public.ecr.aws/docker/library/busybox:stable
+          RUN echo built > /built
+          CMD ["cat", "/built"]
+          DOCKERFILE
+          docker buildx version
+          docker buildx build --load -t cattery-image-test:local "$ctx"
+          docker run --rm cattery-image-test:local
+
+      - name: Functional — compile a tiny C / Go / Java / Rust program
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          tmp=$(mktemp -d)
+          # C
+          cat > "$tmp/hello.c" <<'C'
+          #include <stdio.h>
+          int main(void){ puts("hello-c"); return 0; }
+          C
+          gcc -O2 -o "$tmp/hello-c" "$tmp/hello.c" && "$tmp/hello-c"
+          # Go
+          cat > "$tmp/hello.go" <<'GO'
+          package main
+          import "fmt"
+          func main(){ fmt.Println("hello-go") }
+          GO
+          ( cd "$tmp" && go run hello.go )
+          # Java
+          cat > "$tmp/Hello.java" <<'JAVA'
+          public class Hello { public static void main(String[] a){ System.out.println("hello-java"); } }
+          JAVA
+          ( cd "$tmp" && javac Hello.java && java Hello )
+          # Rust (only if a toolchain is installed via rustup)
+          if rustup show active-toolchain >/dev/null 2>&1; then
+              cat > "$tmp/hello.rs" <<'RUST'
+          fn main(){ println!("hello-rust"); }
+          RUST
+              rustc -O "$tmp/hello.rs" -o "$tmp/hello-rust" && "$tmp/hello-rust"
+          else
+              echo "(rustup has no default toolchain installed — skipping Rust compile)"
+          fi
+
+      # For comparing two image versions: download this artifact from a run
+      # on each and diff the files.
+      - name: Package list
+        if: always()
+        shell: bash
+        run: dpkg-query -W -f='${Package} ${Version}\n' | sort > "packages-${{ matrix.runner }}.txt"
+
+      - name: Upload package list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: packages-${{ matrix.runner }}.txt
+          retention-days: 14
+
+      - name: Download package list again
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ matrix.runner }}
+          path: artifact-roundtrip
+
+      - name: Artifact round trip is intact
+        if: always()
+        shell: bash
+        run: cmp "packages-${{ matrix.runner }}.txt" "artifact-roundtrip/packages-${{ matrix.runner }}.txt" && echo "artifact round trip OK"
+
+  # The standard polkadot-sdk job shape: a job inside the ci-unified container
+  # (privileged, for tests that use the unshare syscall) that builds and tests
+  # a crate. It exercises what the runner image contributes to such a job:
+  # docker, the kernel and the workspace disk.
+  #
+  # Plain cargo on purpose. The real jobs wrap it in forklift, but forklift
+  # comes from the container image, and its cache is a GCS bucket reached with
+  # the VM's service account. Neither is part of the runner image, so a build
+  # through forklift would only add a dependency that can fail on its own.
+  # `forklift version` stays as a check that the tool starts.
+  container-build:
+    name: container build (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - parity-large             # RUNNER
+          - parity-large-persistent  # RUNNER, persistent variant
+          - parity-int-ubuntu        # same template family as parity-default
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    container:
+      image: docker.io/paritytech/ci-unified:bookworm-1.93.0-2026-01-27-v202610221141
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain inside the container
+        run: |
+          set -e
+          git config --global --add safe.directory '*'
+          rustc --version
+          cargo --version
+          forklift version
+          df -h .
+
+      - name: unshare works (needs --privileged)
+        run: unshare --user --map-root-user true && echo "unshare OK"
+
+      - name: cargo build + nextest
+        run: |
+          set -e
+          cargo new --lib --vcs none e2e-crate
+          cd e2e-crate
+          cat > src/lib.rs <<'RUST'
+          pub fn add(a: u64, b: u64) -> u64 { a + b }
+          #[cfg(test)]
+          mod tests {
+              #[test]
+              fn adds() { assert_eq!(super::add(2, 2), 4); }
+          }
+          RUST
+          # The crate has no dependencies, so nothing is fetched from crates.io.
+          cargo build --release --offline
+          cargo nextest run --offline
+
+  # Like matrix_job in test-cattery-gce-stg.yml, with four jobs instead of
+  # ten: a burst that makes cattery create several VMs for one tray type at
+  # once. Four keeps parity-large at 7 VMs for the whole run (one each from
+  # test-image, container-build and long, plus these), under its staging
+  # maxTrays of 10, so no job waits for a slot.
+  scale:
+    if: ${{ inputs.scale }}
+    name: scale ${{ matrix.job }}
+    runs-on: parity-large
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [0, 1, 2, 3]
+    steps:
+      - run: echo "job#${{ matrix.job }} on $(hostname)"
+      - run: sleep 30s
+
+  # Like long_job in test-cattery-gce-stg.yml, but 16 minutes instead of 10,
+  # so it is still running when cattery's 15-minute stale-tray check passes.
+  long:
+    if: ${{ inputs.long }}
+    runs-on: parity-large
+    timeout-minutes: 25
+    steps:
+      - run: sleep 960s
+      - run: echo "long job finished on $(hostname)"
